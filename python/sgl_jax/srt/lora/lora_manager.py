@@ -45,10 +45,8 @@ class LoRAManager:
     - Adapters are transferred to device memory pool on-demand per batch
 
     Future enhancements (V2+):
-    - Dynamic adapter loading/unloading
-    - LRU/FIFO eviction policies
+    - LRU/FIFO eviction policies for Device Memory Pool
     - Adapter registry with async loading
-    - Support for larger number of adapters than memory pool slots
 
     Attributes:
         max_loras_per_batch: Maximum number of LoRA adapters per batch
@@ -61,6 +59,10 @@ class LoRAManager:
         loras: Dict mapping lora_id -> LoRAAdapter (CPU-side weights)
         lora_refs: Dict mapping lora_id -> LoRARef
         memory_pool: LoRAMemoryPool instance
+        max_loaded_loras: Maximum number of LoRA adapters allowed in CPU memory
+        lora_eviction_policy: Eviction policy (e.g., "lru") when max is reached
+        cpu_lru_access_step: Step counter for CPU LRU tracking
+        cpu_access_history: Dict mapping lora_id -> access_step
     """
 
     def __init__(
@@ -110,7 +112,14 @@ class LoRAManager:
         self.head_dim = getattr(base_hf_config, "head_dim", None)
         if self.head_dim is None:
             self.head_dim = self.hidden_size // self.num_attention_heads
+
         self.static_lora = server_args.enable_static_lora
+
+        # Eviction and max limits
+        self.max_loaded_loras = getattr(server_args, "max_loaded_loras", None)
+        self.lora_eviction_policy = getattr(server_args, "lora_eviction_policy", "lru")
+        self.cpu_lru_access_step = 0
+        self.cpu_access_history: dict[str, int] = {}
 
         # Get original num_kv_heads and tp_size for replication
         if model_config is not None:
@@ -404,6 +413,85 @@ class LoRAManager:
             weights_summary if weights_summary else "all_empty",
         )
 
+        # Evict CPU adapters if we exceed the limit
+        self._evict_from_cpu_if_needed()
+
+    def touch_lora_cpu_cache(self, lora_id: str):
+        """Update the access time for a LoRA adapter for LRU eviction."""
+        self.cpu_lru_access_step += 1
+        self.cpu_access_history[lora_id] = self.cpu_lru_access_step
+
+    def _evict_from_cpu_if_needed(self):
+        """Evict the least recently used adapter from CPU memory if limits are exceeded."""
+        if self.max_loaded_loras is None or self.max_loaded_loras <= 0:
+            return  # No limit set
+
+        while len(self.loras) > self.max_loaded_loras:
+            # Find the least recently used unpinned adapter to evict
+            min_access = float("inf")
+            evict_candidate = None
+
+            for lora_id, _ in self.loras.items():
+                is_pinned = self.lora_refs[lora_id].pinned if lora_id in self.lora_refs else False
+                if is_pinned:
+                    continue
+
+                access_step = self.cpu_access_history.get(lora_id, 0)
+                if access_step < min_access:
+                    min_access = access_step
+                    evict_candidate = lora_id
+
+            if evict_candidate is not None:
+                logger.info("Evicting LoRA adapter %s from CPU memory (LRU)", evict_candidate)
+                self.loras.pop(evict_candidate)
+                self.cpu_access_history.pop(evict_candidate, None)
+            else:
+                logger.warning(
+                    "Cannot evict from CPU cache: all %d adapters are pinned, but limit is %d",
+                    len(self.loras),
+                    self.max_loaded_loras,
+                )
+                break
+
+    def remove_lora(self, lora_id: str) -> bool:
+        """
+        Explicitly remove a LoRA adapter from all caches and pools.
+
+        Args:
+            lora_id: The ID of the LoRA adapter to remove
+
+        Returns:
+            bool: True if it was removed, False if it wasn't found
+        """
+        success = False
+
+        # 1. Remove from configs / metadata
+        if lora_id in self.configs:
+            self.configs.pop(lora_id, None)
+
+            lora_ref = self.lora_refs.pop(lora_id, None)
+            if lora_ref and lora_ref.pinned:
+                self.num_pinned_loras -= 1
+
+            success = True
+
+        # 2. Remove from CPU weights
+        if lora_id in self.loras:
+            self.loras.pop(lora_id)
+            self.cpu_access_history.pop(lora_id, None)
+            success = True
+
+        # 3. Remove from device memory pool
+        if self.memory_pool.remove_lora(lora_id):
+            success = True
+
+        if success:
+            logger.info("Successfully removed LoRA adapter %s", lora_id)
+        else:
+            logger.debug("Attempted to remove LoRA adapter %s but it was not found", lora_id)
+
+        return success
+
     def can_support(self, config: LoRAConfig) -> bool:
         """Check if memory pool can support the given LoRA config."""
         return self.memory_pool.can_support(config)
@@ -440,10 +528,27 @@ class LoRAManager:
             )
 
         def prepare_dynamic_lora_batch():
+            pinned_uids = {
+                lora_id
+                for lora_id, lora_ref in getattr(self, "lora_refs", {}).items()
+                if lora_ref.pinned
+            }
+
+            # Dynamic loading of CPU weights if needed
+            for uid in cur_uids:
+                if uid is not None and uid not in self.loras and uid in self.configs:
+                    logger.info("Dynamically loading weights for LoRA adapter %s", uid)
+                    self.load_lora_weights(self.lora_refs[uid])
+
+                # Update CPU LRU tracking
+                if uid is not None and uid in self.loras:
+                    self.touch_lora_cpu_cache(uid)
+
             # Load adapters into device memory pool (CPU -> device transfer)
-            has_new_weights = self.memory_pool.prepare_lora_batch(
+            new_weights_loaded = self.memory_pool.prepare_lora_batch(
                 cur_uids=cur_uids,
                 lora_adapters=self.loras,
+                pinned_uids=pinned_uids,
             )
 
             for i, uid in enumerate(model_worker_batch.lora_ids):
@@ -459,7 +564,7 @@ class LoRAManager:
                 lora_ranks=lora_ranks,
                 scalings=scalings,
             )
-            return has_new_weights
+            return new_weights_loaded
 
         if self.static_lora:
             prepare_static_lora_batch()

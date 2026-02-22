@@ -59,8 +59,7 @@ class LoRAMemoryPool:
     JAX-based memory pool for LoRA adapters.
 
     Unlike PyTorch version, this uses functional updates and pytree registration
-    for JAX jit compatibility. No eviction policy is implemented - uses simple
-    incremental buffer allocation.
+    for JAX jit compatibility. It supports LRU-based adapter slot eviction.
 
     Attributes:
         max_loras_per_batch: Maximum number of LoRA adapters per batch
@@ -141,6 +140,8 @@ class LoRAMemoryPool:
         # These are mutable Python objects used for bookkeeping
         self.uid_to_buffer_id: dict[str | None, int] = {}
         self.buffer_id_to_uid: list[str | None | EmptySlot] = [EMPTY_SLOT] * max_loras_per_batch
+        self.uid_last_access_step: dict[str | None, int] = {}
+        self.access_step: int = 0
 
         # Device buffers (in pytree) - initialized in init_buffers()
         self.A_buffer: dict[str, list[jax.Array]] = {}
@@ -177,6 +178,8 @@ class LoRAMemoryPool:
             "module_names": module_names,
             "uid_to_buffer_id": self.uid_to_buffer_id,
             "buffer_id_to_uid": self.buffer_id_to_uid,
+            "uid_last_access_step": self.uid_last_access_step,
+            "access_step": self.access_step,
         }
         return (children, aux_data)
 
@@ -203,6 +206,8 @@ class LoRAMemoryPool:
         obj.num_kv_replicas = aux_data.get("num_kv_replicas", 1)
         obj.uid_to_buffer_id = aux_data["uid_to_buffer_id"]
         obj.buffer_id_to_uid = aux_data["buffer_id_to_uid"]
+        obj.uid_last_access_step = aux_data.get("uid_last_access_step", {})
+        obj.access_step = aux_data.get("access_step", 0)
 
         # Reconstruct A_buffer and B_buffer
         a_buffer_flat, b_buffer_flat = children
@@ -357,15 +362,17 @@ class LoRAMemoryPool:
         self,
         cur_uids: set[str | None],
         lora_adapters: dict[str | None, LoRAAdapter],
+        pinned_uids: set[str | None] | None = None,
     ) -> bool:
         """
         Prepare LoRA batch by loading adapters into buffer slots.
 
-        Simplified version without eviction policy - uses incremental allocation.
+        Uses empty-slot reuse first, then LRU eviction of inactive adapters if needed.
 
         Args:
             cur_uids: Set of lora_ids needed for current batch
             lora_adapters: Dict mapping lora_id to LoRAAdapter
+            pinned_uids: Optional set of adapter ids that must not be evicted
 
         Returns:
             bool: True if new weights were loaded (requires updating references), False otherwise.
@@ -374,35 +381,78 @@ class LoRAMemoryPool:
             ValueError: If no buffer slots available
         """
 
+        def normalize_uid(uid: str | None) -> str:
+            return "0" if uid is None else uid
+
+        def touch_uid(uid: str):
+            self.access_step += 1
+            self.uid_last_access_step[uid] = self.access_step
+
+        def pick_lru_evict_uid() -> str | None:
+            candidates: list[tuple[int, str]] = []
+            for loaded_uid, buffer_id in self.uid_to_buffer_id.items():
+                if loaded_uid in {"0", None} or buffer_id == 0:
+                    continue
+                if loaded_uid in normalized_cur_uids or loaded_uid in normalized_pinned_uids:
+                    continue
+                candidates.append((self.uid_last_access_step.get(loaded_uid, -1), loaded_uid))
+
+            if not candidates:
+                return None
+
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            return candidates[0][1]
+
         def get_available_buffer_slot(uid: str) -> int:
-            """Find next available buffer slot (simple incremental allocation)."""
+            """Find next available buffer slot with LRU eviction fallback."""
             # 0 is reserved for request without LoRA
             if uid == "0":
                 return 0
-            for buffer_id in range(1, self.max_loras_per_batch + 1):
-                # 0 is reserved for zeros, so add 1 to match user's expectation.
+            for buffer_id in range(1, self.max_loras_per_batch):
                 if self.buffer_id_to_uid[buffer_id] == EMPTY_SLOT:
                     return buffer_id
 
+            evict_uid = pick_lru_evict_uid()
+            if evict_uid is not None:
+                evict_buffer_id = self.uid_to_buffer_id.pop(evict_uid)
+                self.buffer_id_to_uid[evict_buffer_id] = EMPTY_SLOT
+                self.uid_last_access_step.pop(evict_uid, None)
+                # Clear stale weights before reusing the slot.
+                self.load_lora_weight_to_buffer(
+                    uid=None, buffer_id=evict_buffer_id, lora_adapter=None
+                )
+                logger.info("Evicted LoRA %s from buffer slot %d", evict_uid, evict_buffer_id)
+                return evict_buffer_id
+
             raise ValueError(
-                "No available buffer slots. Max %d LoRA adapters per batch exceeded.",
+                "No available buffer slots for current LoRA set. "
+                "max_loras_per_batch=%d, current_uids=%s, pinned_uids=%s",
                 self.max_loras_per_batch,
+                sorted(normalized_cur_uids),
+                sorted(normalized_pinned_uids),
             )
 
+        normalized_cur_uids = {normalize_uid(uid) for uid in cur_uids}
+        normalized_pinned_uids = (
+            {normalize_uid(uid) for uid in pinned_uids} if pinned_uids is not None else set()
+        )
         has_new_weights = False
 
         # Load each adapter that's not already loaded
-        for uid in cur_uids:
+        for uid in sorted(normalized_cur_uids):
             if uid not in self.uid_to_buffer_id:
                 buffer_id = get_available_buffer_slot(uid)
                 self.uid_to_buffer_id[uid] = buffer_id
                 self.buffer_id_to_uid[buffer_id] = uid
-                lora_adapter = lora_adapters.get(uid)
-                self.load_lora_weight_to_buffer(uid, buffer_id, lora_adapter)
+                lora_adapter = None if uid == "0" else lora_adapters.get(uid)
+                # For the base slot, always load explicit zero buffers.
+                load_uid = None if uid == "0" else uid
+                self.load_lora_weight_to_buffer(load_uid, buffer_id, lora_adapter)
                 has_new_weights = True
                 logger.info("Loaded LoRA %s into buffer slot %d", uid, buffer_id)
             else:
                 logger.debug("LoRA %s already in buffer slot %d", uid, self.uid_to_buffer_id[uid])
+            touch_uid(uid)
 
         return has_new_weights
 
@@ -428,24 +478,60 @@ class LoRAMemoryPool:
             b_zero_matrix_shape = (output_dim, max_lora_rank)
             return a_zero_matrix_shape, b_zero_matrix_shape
 
+        def get_ab_zero_matrix(module_name: str):
+            a_shape, b_shape = get_ab_zero_matrix_shape(module_name)
+            return (
+                jnp.zeros(a_shape, dtype=self.dtype),
+                jnp.zeros(b_shape, dtype=self.dtype),
+            )
+
+        def load_weight_to_zero_matrix(
+            weight: jax.Array | None,
+            zero_matrix: jax.Array,
+            uid: str | None,
+            layer_id: int,
+            module_name: str,
+            is_lora_a: bool,
+        ) -> jax.Array:
+            if weight is None:
+                return zero_matrix
+
+            if len(weight.shape) != 2:
+                raise ValueError(
+                    f"Expected rank-2 LoRA weight for {uid=} {layer_id=} {module_name=} "
+                    f"{'A' if is_lora_a else 'B'} matrix, got shape={weight.shape}"
+                )
+
+            rows = min(weight.shape[0], zero_matrix.shape[0])
+            cols = min(weight.shape[1], zero_matrix.shape[1])
+            if rows != weight.shape[0] or cols != weight.shape[1]:
+                logger.warning(
+                    "Clipping LoRA %s matrix for uid=%s layer=%d module=%s from %s to (%d, %d)",
+                    "A" if is_lora_a else "B",
+                    uid,
+                    layer_id,
+                    module_name,
+                    weight.shape,
+                    rows,
+                    cols,
+                )
+
+            return zero_matrix.at[:rows, :cols].set(weight[:rows, :cols].astype(self.dtype))
+
         with jax.set_mesh(self.mesh):
             if uid is None:
                 # Base model: zero out the buffer slot
                 logger.debug("Loading base model (zeros) into buffer slot %d", buffer_id)
                 for module_name in self.target_modules:
                     for layer_id in range(self.num_layers):
-                        a_shape, b_shape = get_ab_zero_matrix_shape(module_name)
+                        a_zeros, b_zeros = get_ab_zero_matrix(module_name)
                         # Zero out A buffer
                         self.A_buffer[module_name][layer_id] = (
-                            self.A_buffer[module_name][layer_id]
-                            .at[buffer_id]
-                            .set(jnp.zeros(a_shape, dtype=self.dtype))
+                            self.A_buffer[module_name][layer_id].at[buffer_id].set(a_zeros)
                         )
                         # Zero out B buffer
                         self.B_buffer[module_name][layer_id] = (
-                            self.B_buffer[module_name][layer_id]
-                            .at[buffer_id]
-                            .set(jnp.zeros(b_shape, dtype=self.dtype))
+                            self.B_buffer[module_name][layer_id].at[buffer_id].set(b_zeros)
                         )
                 return
 
@@ -453,17 +539,13 @@ class LoRAMemoryPool:
                 logger.warning("LoRA adapter %s is None, loading zeros", uid)
                 # Treat as base model if adapter is None
                 for module_name in self.target_modules:
-                    a_shape, b_shape = get_ab_zero_matrix_shape(module_name)
                     for layer_id in range(self.num_layers):
+                        a_zeros, b_zeros = get_ab_zero_matrix(module_name)
                         self.A_buffer[module_name][layer_id] = (
-                            self.A_buffer[module_name][layer_id]
-                            .at[buffer_id]
-                            .set(jnp.zeros(a_shape, dtype=self.dtype))
+                            self.A_buffer[module_name][layer_id].at[buffer_id].set(a_zeros)
                         )
                         self.B_buffer[module_name][layer_id] = (
-                            self.B_buffer[module_name][layer_id]
-                            .at[buffer_id]
-                            .set(jnp.zeros(b_shape, dtype=self.dtype))
+                            self.B_buffer[module_name][layer_id].at[buffer_id].set(b_zeros)
                         )
                 return
 
@@ -484,7 +566,9 @@ class LoRAMemoryPool:
 
                 # Process each target module
                 for module_name in self.target_modules:
-                    a_shape, b_shape = get_ab_zero_matrix_shape(module_name)
+                    # Always start from explicit zeros for each slot write to avoid
+                    # stale values from previously loaded adapters.
+                    a_to_load, b_to_load = get_ab_zero_matrix(module_name)
                     # Extract and load weights for this module
                     lora_a, lora_b = self._extract_module_weights(
                         layer_weights, layer_id, module_name
@@ -506,12 +590,21 @@ class LoRAMemoryPool:
                             lora_b, is_lora_a=False, module_name=module_name
                         )
 
-                        # Load into buffer
-                        self.A_buffer[module_name][layer_id] = (
-                            self.A_buffer[module_name][layer_id].at[buffer_id].set(lora_a)
+                        a_to_load = load_weight_to_zero_matrix(
+                            lora_a,
+                            a_to_load,
+                            uid=uid,
+                            layer_id=layer_id,
+                            module_name=module_name,
+                            is_lora_a=True,
                         )
-                        self.B_buffer[module_name][layer_id] = (
-                            self.B_buffer[module_name][layer_id].at[buffer_id].set(lora_b)
+                        b_to_load = load_weight_to_zero_matrix(
+                            lora_b,
+                            b_to_load,
+                            uid=uid,
+                            layer_id=layer_id,
+                            module_name=module_name,
+                            is_lora_a=False,
                         )
 
                         if layer_id == 0:  # Log details for first layer only
@@ -529,16 +622,14 @@ class LoRAMemoryPool:
                             module_name,
                             layer_id,
                         )
-                        self.A_buffer[module_name][layer_id] = (
-                            self.A_buffer[module_name][layer_id]
-                            .at[buffer_id]
-                            .set(jnp.zeros(a_shape, dtype=self.dtype))
-                        )
-                        self.B_buffer[module_name][layer_id] = (
-                            self.B_buffer[module_name][layer_id]
-                            .at[buffer_id]
-                            .set(jnp.zeros(b_shape, dtype=self.dtype))
-                        )
+
+                    # Load into buffer (always writes explicit values built from zeros).
+                    self.A_buffer[module_name][layer_id] = (
+                        self.A_buffer[module_name][layer_id].at[buffer_id].set(a_to_load)
+                    )
+                    self.B_buffer[module_name][layer_id] = (
+                        self.B_buffer[module_name][layer_id].at[buffer_id].set(b_to_load)
+                    )
 
             # Log summary of loaded weights
             logger.info(
@@ -852,7 +943,8 @@ class LoRAMemoryPool:
 
     def get_buffer_id(self, lora_uid: str | None) -> int:
         """Get buffer slot ID for a given LoRA adapter ID."""
-        return self.uid_to_buffer_id[lora_uid]
+        normalized = "0" if lora_uid is None else lora_uid
+        return self.uid_to_buffer_id[normalized]
 
     def get_array(self, module_name: str, layer_id: int, is_lora_a: bool) -> jax.Array:
         """
@@ -872,3 +964,29 @@ class LoRAMemoryPool:
             return self.A_buffer[module_name][layer_id]
         else:
             return self.B_buffer[module_name][layer_id]
+
+    def remove_lora(self, lora_id: str) -> bool:
+        """
+        Explicitly remove a LoRA adapter from the device memory pool.
+
+        This clears the weights from the VRAM buffers and frees up the slot
+        for future reuse.
+
+        Args:
+            lora_id: The ID of the LoRA adapter to remove
+
+        Returns:
+            bool: True if it was removed, False if it wasn't found in the pool
+        """
+        if lora_id not in self.uid_to_buffer_id:
+            return False
+
+        buffer_id = self.uid_to_buffer_id.pop(lora_id)
+        self.buffer_id_to_uid[buffer_id] = EMPTY_SLOT
+        self.uid_last_access_step.pop(lora_id, None)
+
+        # Clear stale weights with explicit zeros
+        self.load_lora_weight_to_buffer(uid=None, buffer_id=buffer_id, lora_adapter=None)
+
+        logger.info("Removed LoRA %s from device memory pool slot %d", lora_id, buffer_id)
+        return True
